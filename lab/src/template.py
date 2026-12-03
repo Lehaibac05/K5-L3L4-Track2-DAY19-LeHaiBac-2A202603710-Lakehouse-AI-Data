@@ -246,8 +246,28 @@ def reembed_incremental(
     CRITICAL: Preserve ALL prior rows in `existing_embeddings` so old and new vectors
     coexist on separate rows during model/dimension cutover!
     """
-    _ = (chunks, existing_embeddings, embedder, model_id, dimension)
-    return []
+    # B1: GIỮ toàn bộ hàng cũ (copy list để không sửa list của người gọi)
+    result = list(existing_embeddings)
+
+    # B2: gom các khóa đã có vào một set để tra cứu nhanh
+    seen = {(r["chunk_hash"], r["model_id"], int(r["dimension"])) for r in existing_embeddings}
+
+    # B3: duyệt từng chunk, chỉ embed chunk có khóa chưa có
+    for chunk in chunks:
+        key = (chunk["chunk_hash"], model_id, int(dimension))
+        if key in seen:
+            continue  # đã có vector cho đúng nội dung + model + dimension này
+        seen.add(key)
+        vector = embedder.embed(chunk["text"], dimension=dimension)
+        result.append({
+            "chunk_id": chunk["chunk_id"],
+            "chunk_hash": chunk["chunk_hash"],
+            "model_id": model_id,
+            "dimension": int(dimension),
+            "vector": vector,
+        })
+
+    return result
 
 
 def run_hash_keyed_reembed_drill() -> Dict[str, Any]:
@@ -298,12 +318,29 @@ def run_partition_pruning_drill(warehouse_dir: Optional[Path] = None) -> Dict[st
     append each document's chunks into separate data files by depot/region, and verify
     `explain_pruning(region_prefix='HN', depot_id='HN-CG')` skips non-matching files (`files_pruned >= 2`).
     """
-    _ = warehouse_dir
+    # B1: tạo bảng CÓ partition spec: bucket(4, depot_id) + truncate(2, region)
+    base_dir = Path(warehouse_dir) if warehouse_dir is not None else Path(tempfile.mkdtemp())
+    table = LocalIcebergCatalog(base_dir).create_table(
+        "logix.policy_chunks_partitioned",
+        partition_spec={"depot_buckets": 4, "region_truncate": 2},
+    )
+
+    # B2: nhóm chunk theo doc_id -> mỗi nhóm một lần append = một file riêng (mỗi doc thuộc 1 bưu cục)
+    v1_rows = json.loads((RAW_DATA_DIR / "logix_corpus_v1.json").read_text(encoding="utf-8"))
+    by_doc: Dict[str, List[Dict[str, Any]]] = {}
+    for row in v1_rows:
+        by_doc.setdefault(row["doc_id"], []).append(row)
+    for rows in by_doc.values():
+        table.append_rows(rows)
+
+    # B3: kế hoạch pruning cho truy vấn bưu cục HN-CG / vùng HN
+    plan = table.explain_pruning(region_prefix="HN", depot_id="HN-CG")
+
     return {
-        "total_files": 0,
-        "files_scanned": 0,
-        "files_pruned": 0,
-        "matched_chunk_ids": [],
+        "total_files": plan["total_files"],
+        "files_scanned": plan["files_scanned"],
+        "files_pruned": plan["files_pruned"],
+        "matched_chunk_ids": sorted(r["chunk_id"] for r in plan["matched_rows"]),
     }
 
 
