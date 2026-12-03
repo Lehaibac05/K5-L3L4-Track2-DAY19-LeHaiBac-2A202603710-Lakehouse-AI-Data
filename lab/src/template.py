@@ -187,15 +187,46 @@ def run_delete_but_still_there_drill(warehouse_dir: Optional[Path] = None) -> Di
            (`prior_snapshot_readable_after_expire == False`), and verify `recall_file.exists()` is STILL True!
         6. Call `table.remove_orphan_files()` -> verify `physical_file_exists_after_orphan_cleanup == False`.
     """
-    _ = warehouse_dir
+    recall_id = "CHUNK-RECALL-01"
+
+    # B1: tạo bảng, nạp 8 chunk v1
+    base_dir = Path(warehouse_dir) if warehouse_dir is not None else Path(tempfile.mkdtemp())
+    table = LocalIcebergCatalog(base_dir).create_table("logix.policy_chunks")
+    v1_rows = json.loads((RAW_DATA_DIR / "logix_corpus_v1.json").read_text(encoding="utf-8"))
+    table.append_rows(v1_rows)
+
+    # B2: append chunk thu hồi trong commit RIÊNG -> giữ cả snapshot id và đường dẫn file
+    recall_rows = json.loads((RAW_DATA_DIR / "logix_recalled_chunk.json").read_text(encoding="utf-8"))
+    snap_before_delete, recall_file = table.append_rows(recall_rows)
+
+    # B3: xóa logic -> tạo snapshot mới không còn tham chiếu file thu hồi
+    table.logical_delete([recall_id])
+
+    # B4: kiểm tra ngay sau delete
+    present_in_latest = any(r["chunk_id"] == recall_id for r in table.read_rows())
+    present_in_prior = any(r["chunk_id"] == recall_id for r in table.read_rows(snapshot_id=snap_before_delete))
+    exists_after_delete = recall_file.exists()
+
+    # B5: expire snapshot cũ, rồi thử đọc lại snapshot cũ
+    table.expire_snapshots(keep_last=1)
+    try:
+        table.read_rows(snapshot_id=snap_before_delete)
+        prior_readable_after_expire = True   # vẫn đọc được
+    except KeyError:
+        prior_readable_after_expire = False  # snapshot đã bị expire khỏi metadata
+    exists_after_expire = recall_file.exists()  # đo lại: file vẫn còn trên đĩa
+
+    # B6: dọn file mồ côi -> lúc này file mới bị xóa vật lý
+    removed = table.remove_orphan_files()
+
     return {
-        "present_in_latest": True,
-        "present_in_prior_snapshot": False,
-        "physical_file_exists_after_delete": False,
-        "prior_snapshot_readable_after_expire": True,
-        "physical_file_exists_after_expire_before_orphan": False,
-        "physical_file_exists_after_orphan_cleanup": True,
-        "removed_orphan_files": [],
+        "present_in_latest": present_in_latest,
+        "present_in_prior_snapshot": present_in_prior,
+        "physical_file_exists_after_delete": exists_after_delete,
+        "prior_snapshot_readable_after_expire": prior_readable_after_expire,
+        "physical_file_exists_after_expire_before_orphan": exists_after_expire,
+        "physical_file_exists_after_orphan_cleanup": recall_file.exists(),
+        "removed_orphan_files": removed,
     }
 
 
