@@ -45,8 +45,15 @@ def build_run_manifest(
     snapshot_id alongside model_id, dimension, prompt_version, and index_version.
     """
     _ = (run_id, table_name, snapshot_id, model_id, dimension, prompt_version, index_version)
-    return {}
-
+    return {
+        "run_id": run_id,
+        "table": table_name,
+        "snapshot_id": snapshot_id,
+        "model_id": model_id,
+        "dimension": dimension,
+        "prompt_version": prompt_version,
+        "index_version": index_version
+    }
 
 def run_time_travel_proof(warehouse_dir: Optional[Path] = None) -> Dict[str, Any]:
     """TODO 2: Reconstruct the exact historical index input of an older agent answer
@@ -72,16 +79,48 @@ def run_time_travel_proof(warehouse_dir: Optional[Path] = None) -> Dict[str, Any
         - historical_chunk_hashes: List[str]
         - read_did_not_rollback: bool
     """
-    _ = warehouse_dir
+    
+    # B1: thư mục warehouse + bảng
+    base_dir = Path(warehouse_dir) if warehouse_dir is not None else Path(tempfile.mkdtemp())
+    catalog = LocalIcebergCatalog(base_dir)
+    table = catalog.create_table("logix.policy_chunks")              # tên bảng: "logix.policy_chunks"
+
+    # B2: nạp corpus v1, gắn hash, append
+    v1_rows = json.loads((RAW_DATA_DIR /"logix_corpus_v1.json").read_text(encoding="utf-8"))
+    for row in v1_rows:
+        row["chunk_hash"] = compute_chunk_hash(row["text"])                    # dùng compute_chunk_hash(...) trên text
+    snap_v1, _ = table.append_rows(v1_rows)            # append_rows trả về (snapshot_id, file_path)
+
+    # B3: ghi manifest ra đĩa
+    manifest_path = base_dir / "run_manifest.json"
+    manifest = build_run_manifest("run-20261202-1610-001","logix.policy_chunks",snap_v1)
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    # B4: nạp corpus v2 (gắn hash giống B2), cập nhật theo chunk_id
+    v2_rows = json.loads((RAW_DATA_DIR / "logix_corpus_v2_update.json").read_text(encoding="utf-8"))
+    for row in v2_rows:
+        row["chunk_hash"] = compute_chunk_hash(row["text"])
+    snap_v2 = table.replace_rows_by_key(v2_rows, key_field="chunk_id")
+
+    # B5: ĐỌC LẠI manifest từ đĩa rồi time travel
+    loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+    historical_rows = table.read_rows(snapshot_id=loaded["snapshot_id"])  # lấy id từ file, KHÔNG dùng snap_v1
+    latest_rows = table.read_rows()
+    current = table.current_snapshot_id
+
+    # B6: lấy text của CHUNK-COD-01A ở hai phiên bản
+    historical_cod_text = next(r["text"] for r in historical_rows if r["chunk_id"] == "CHUNK-COD-01A")
+    latest_cod_text = next(r["text"] for r in latest_rows if r["chunk_id"] == "CHUNK-COD-01A")
+
     return {
-        "manifest_path": "",
-        "snap_v1": 0,
-        "snap_v2": 0,
-        "current_snapshot_after_time_travel": -1,
-        "historical_cod_text": "",
-        "latest_cod_text": "",
-        "historical_chunk_hashes": [],
-        "read_did_not_rollback": False,
+        "manifest_path": str(manifest_path),
+        "snap_v1": snap_v1,
+        "snap_v2": snap_v2,
+        "current_snapshot_after_time_travel": current,
+        "historical_cod_text": historical_cod_text,
+        "latest_cod_text": latest_cod_text,
+        "historical_chunk_hashes": [r["chunk_hash"] for r in historical_rows],
+        "read_did_not_rollback": current == snap_v2,
     }
 
 
